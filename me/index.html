@@ -1082,6 +1082,161 @@ const saveLS=()=>{try{localStorage.setItem(LSK+"-cfg",JSON.stringify({...CFG,col
 /* ============================================================
    共用
    ============================================================ */
+/* @@FENDUAN-BEGIN 自動分段（中盤第一手、官子第一手） */
+/* fenduan_cut.js — 自動分段：從 Kifu Analyzer 的分析資料算出「中盤第一手」和「官子第一手」。版本 2026-12-23。
+   純函式，不用任何套件、不碰 DOM、不連網。全域只有 fenduanCut、fenduanKey 兩個名字。
+
+   fenduanCut(nodes, result) → {mid, end, raw, why}
+     nodes  每手一個物件，照順序（第 1 手＝nodes[0]，黑先，黑白交替）：
+              p    著手座標，SGF 兩字元（"pd"）；虛手 "--"（"tt"、""、盤外座標也當虛手）
+              i    該手註解 JSON 的 "i"（形勢判斷，361 字元，JSON.parse 之後的字串）
+              pi   該手註解 JSON 的 "pi"（輪到的人虛手時的形勢判斷，361 字元）
+              lead 該手註解 JSON 的 s[1]（黑領先目數，不要先四捨五入）
+            註解存的都是「下這一手之前」的局面，照原樣傳進來就好，不用自己位移。
+     result SGF 的 RE（"W+R"、"B+3.5"…），只用來判斷誰贏（12 目規則）
+     mid    中盤第一手（1 起算）。布局＝第 1～mid−1 手
+     end    官子第一手（1 起算）；null＝這局沒有官子，中盤算到最後一手
+     raw    套 12 目規則之前的官子第一手（檢查用，不用存）
+     why    正常是 ""；不能分段時 mid、end 都是 null，why 說明原因
+   12 目規則：官子第一手之前的目差超過 12 目，而且領先的人最後贏了 → 沒有官子。
+
+   fenduanKey(m) → 16 字元的鍵。m＝資料庫紀錄的 m 欄（每手 2 字元、虛手 "--"）。拿來查舊棋的切點表。 */
+var fenduanCut = (function () {
+  "use strict";
+  var MID = {mu:[0.5393624868282408,0.6840997346134421,0.6455216016859938,0.17544902459286263,0.19757639620653444,0.37686795820312663,0.3544529561318036,0.5348219194334664,0.523715400486703,0.3313312258517763,0.9713821566561293,0.4029855988760103,1.0846680716543713,0.2057077625570762,0.4393835616438376,0.4311146235803747,0.47082638579260505],sd:[0.3166951512374773,0.29186369868225975,0.29149160394598067,0.1876209912510385,0.1942485120494862,0.15771117101660803,0.12604422493700862,0.19143097712363868,0.19092328241220485,0.488087107876277,0.6116537705909096,0.5596325155808577,0.6111851826634113,0.15535249858710137,0.21350733584174306,0.18560354024296255,0.21377194367944025],w:[5.955664579789914,-0.49003124707518714,-0.9662295999909437,-0.006547529227037889,0.4155205734398895,-0.7347383321165286,-1.0703443149390826,0.23004563237910505,0.2985602564524361,1.0692903351570688,-0.007877234556681942,0.7104149588604531,-0.45982995361095025,-0.0008475064846879002,0.19322762838006868,-0.08386736330381797,-1.0973396483514368],b:1.5483436613048533};
+  var END = {mu:[1.571395623116236,0.5734503996854938,0.5704228054739132,0.30290918621412194,0.30829136791657646,0.39910649909017126,0.4075868643536027,0.3994103549224049,0.3820972695275814,0.3529550517625475,0.8316144673044252,0.345380684051892,0.792818765561535,0.3138287916976096,0.4467559972722239,0.44787949427259727,0.4450072074433249,13.628453413291334,12.941943883364736],sd:[0.6922048323642476,0.2711394510210621,0.2753264258477669,0.24358608498426693,0.24908383213290566,0.1348954852995703,0.1433619930103741,0.26162836088523433,0.2726524750802547,0.6402623458234843,0.8939852858004483,0.6542087418585499,0.9060792437642444,0.2074793517888416,0.21850189180862784,0.19189028317139928,0.2099565882809435,8.844176588139963,8.72131845814791],w:[2.4184612461883868,-0.44474638371009156,-0.04711636093408565,0.7467336022941161,0.24783038806309363,0.00658295818423806,-0.08966876160701218,-0.24431139811022753,-0.09758093381680598,-0.30331533813093486,-0.20527984517073247,-0.30241158135045365,-0.42441477862393234,0.5994543038251546,-0.3717937943130153,-0.08039584559443541,0.248462028932362,-0.7409655592722388,-0.6371767880301471],b:1.1595864888864191};
+  var MIN_MOVES = 40, W = 10;
+
+  /* 形勢判斷的一個字元 → -1～1（黑為正）。先捨入成 float32 再 float16，跟訓練時的 Python 版一樣 */
+  function half(x) {
+    if (!x) return 0;
+    var a = Math.abs(x), e = Math.max(-14, Math.floor(Math.log2(a))), u = Math.pow(2, e - 10), q = a / u, r = Math.floor(q), d = q - r;
+    if (d > 0.5 || (d === 0.5 && r % 2)) r++;
+    return (x < 0 ? -1 : 1) * r * u;
+  }
+  var DEC = (function () {
+    var s = [], t = {}, c, k;
+    for (c = 33; c < 127; c++) if (c !== 93 && c !== 92 && c !== 34 && c !== 91) s.push(c);
+    for (k = 0; k < s.length; k++) t[s[k]] = half(Math.fround(k / (s.length - 1) * 2 - 1));
+    return t;
+  })();
+  function decode(str) {
+    var o = new Float64Array(361), k, v;
+    for (k = 0; k < 361; k++) { v = DEC[str.charCodeAt(k)]; o[k] = v === undefined ? -1 : v; }
+    return o;
+  }
+  var NB = (function () {
+    var r = [], x, y;
+    for (y = 0; y < 19; y++) for (x = 0; x < 19; x++) {
+      var p = y * 19 + x, n = [];
+      if (x > 0) n.push(p - 1); if (x < 18) n.push(p + 1); if (y > 0) n.push(p - 19); if (y < 18) n.push(p + 19);
+      r.push(n);
+    }
+    return r;
+  })();
+  function chain(b, p) {
+    var col = b[p], seen = {}, st = [p], out = [p], lib = false; seen[p] = 1;
+    while (st.length) NB[st.pop()].forEach(function (q) {
+      if (b[q] === 0) lib = true;
+      else if (b[q] === col && !seen[q]) { seen[q] = 1; st.push(q); out.push(q); }
+    });
+    return { s: out, lib: lib };
+  }
+  function play(b, p, col) {
+    b[p] = col;
+    NB[p].forEach(function (q) { if (b[q] === -col) { var g = chain(b, q); if (!g.lib) g.s.forEach(function (r) { b[r] = 0; }); } });
+    var me = chain(b, p); if (!me.lib) me.s.forEach(function (r) { b[r] = 0; });
+  }
+  /* 棋塊：上下左右相連，再把「斜連（沒被切斷）」和「隔一路、中間是空點」的同色串併成一塊。回傳 [弱棋的子數, 沒定的子數] */
+  function groupStats(b, own) {
+    var par = new Int16Array(361), p, x, y;
+    for (p = 0; p < 361; p++) par[p] = p;
+    function find(i) { while (par[i] !== i) { par[i] = par[par[i]]; i = par[i]; } return i; }
+    function join(a, c) { var u = find(a), v = find(c); if (u !== v) par[u] = v; }
+    for (y = 0; y < 19; y++) for (x = 0; x < 19; x++) {
+      p = y * 19 + x; var col = b[p]; if (!col) continue;
+      if (x < 18 && b[p + 1] === col) join(p, p + 1);
+      if (y < 18 && b[p + 19] === col) join(p, p + 19);
+      if (x < 18 && y < 18 && b[p + 20] === col && !(b[p + 1] === -col && b[p + 19] === -col)) join(p, p + 20);
+      if (x > 0 && y < 18 && b[p + 18] === col && !(b[p - 1] === -col && b[p + 19] === -col)) join(p, p + 18);
+      if (x < 17 && b[p + 2] === col && b[p + 1] === 0) join(p, p + 2);
+      if (y < 17 && b[p + 38] === col && b[p + 19] === 0) join(p, p + 38);
+    }
+    var sum = {}, cnt = {}, r;
+    for (p = 0; p < 361; p++) if (b[p]) { r = find(p); sum[r] = (sum[r] || 0) + own[p] * b[p]; cnt[r] = (cnt[r] || 0) + 1; }
+    var weak = 0, unset = 0;
+    for (r in cnt) { var s = Math.fround(sum[r] / cnt[r]); if (cnt[r] >= 2 && s > -0.5 && s < 0.5) weak += cnt[r]; if (s > -0.5 && s < 0.8) unset += cnt[r]; }
+    return [weak, unset];
+  }
+  function mean(a, i, j, f) { var s = 0, n = 0; for (i = Math.max(0, i), j = Math.min(a.length, j); i < j; i++) { s += f ? f(a[i]) : a[i]; n++; } return n ? s / n : 0; }
+  function median(a, i, j) { var q = Array.prototype.slice.call(a, i, j).sort(function (u, v) { return u - v; }), n = q.length; return n % 2 ? q[(n - 1) / 2] : (q[n / 2 - 1] + q[n / 2]) / 2; }
+  function prob(M, x) { var z = M.b, k; for (k = 0; k < M.w.length; k++) z += (x[k] - M.mu[k]) / M.sd[k] * M.w[k]; return 1 / (1 + Math.exp(-z)); }
+  function clog(v) { return Math.log(Math.min(1, Math.max(1e-6, v))); }
+
+  return function fenduanCut(nodes, result) {
+    var no = function (w) { return { mid: null, end: null, raw: null, why: w }; };
+    var T = nodes ? nodes.length : 0, t, k;
+    if (T < MIN_MOVES) return no("只有 " + T + " 手，太短，不分段");
+    for (k = 0; k < T; k++) {
+      var nd = nodes[k];
+      if (!nd || typeof nd.i !== "string" || typeof nd.pi !== "string" || nd.i.length !== 361 || nd.pi.length !== 361 || typeof nd.lead !== "number" || !isFinite(nd.lead)) return no("第 " + (k + 1) + " 手沒有形勢判斷（i、pi）或目差");
+    }
+    /* 第 t 格＝第 t 手下完（t＝0 是空盤）。最後一手下完的局面分析檔沒有存，用前一個補 */
+    var own = [], lead = [], val = [];
+    for (t = 0; t <= T; t++) {
+      k = Math.min(t, T - 1); own.push(decode(nodes[k].i)); lead.push(Math.fround(nodes[k].lead));
+      var po = decode(nodes[k].pi), a = 0, c = 0; for (var q = 0; q < 361; q++) { a += own[t][q]; c += po[q]; }
+      val.push((t % 2 ? -1 : 1) * (a - c));                       /* 輪到的人下一手大約值幾目 */
+    }
+    var b = new Int8Array(361), line = [], dist = [], vol = [0], weak = [], unset = [], prev = null, g = groupStats(b, own[0]);
+    weak.push(g[0]); unset.push(g[1]);
+    for (t = 1; t <= T; t++) {
+      var m = /^[a-s]{2}$/.test(nodes[t - 1].p) ? [nodes[t - 1].p.charCodeAt(0) - 97, nodes[t - 1].p.charCodeAt(1) - 97] : null;
+      if (m) play(b, m[1] * 19 + m[0], t % 2 ? 1 : -1);
+      line.push(m ? Math.min(m[0], 18 - m[0], m[1], 18 - m[1]) + 1 : 0);
+      dist.push(t === 1 ? 0 : m && prev ? Math.sqrt((m[0] - prev[0]) * (m[0] - prev[0]) + (m[1] - prev[1]) * (m[1] - prev[1])) : 10);
+      prev = m;
+      var s = 0; for (k = 0; k < 361; k++) s += Math.abs(own[t][k] - own[t - 1][k]); vol.push(s);
+      g = groupStats(b, own[t]); weak.push(g[0]); unset.push(g[1]);
+    }
+    var le = function (n) { return function (v) { return v <= n ? 1 : 0; }; }, d10 = function (v) { return Math.min(v, 10); };
+    var pm = [0], pe = [0];
+    for (t = 1; t <= T; t++) {
+      var f = Math.min(T, t + W), x = [t / 100,
+        mean(line, t - W, t, le(4)), mean(line, t - 1, t - 1 + W, le(4)), mean(line, t - W, t, le(2)), mean(line, t - 1, t - 1 + W, le(2)),
+        mean(dist, t - W, t, d10) / 10, mean(dist, t - 1, t - 1 + W, d10) / 10,
+        mean(vol, t >= W ? t - W + 1 : 1, t + 1) / 30, t < T ? mean(vol, t, t + W) / 30 : 0,
+        weak[t] / 10, unset[t] / 20, weak[f] / 10, unset[f] / 20,
+        t < T ? mean(line, t - 1, t + 19, le(2)) : 1, t < T ? mean(line, t - 1, t + 19, le(3)) : 1, t < T ? mean(line, t - 1, t + 29, le(3)) : 1,
+        mean(line, t - 20, t, le(3))];
+      pm.push(prob(MID, x));
+      x.push(Math.min(40, median(val, Math.max(0, t - 5), t)), Math.min(40, median(val, Math.max(0, t - 1), Math.min(T, t + 9) + 1)));
+      pe.push(prob(END, x));
+    }
+    /* 切點：讓「之前都像前一段、之後都像後一段」的機率最大的那一手 */
+    function best(p, lo, hi, none) {
+      var s = 0, i, bs, bc = lo; for (i = lo; i <= hi; i++) s += clog(p[i]); bs = s;
+      for (i = lo + 1; i <= hi + (none ? 1 : 0); i++) { s += clog(1 - p[i - 1]) - clog(p[i - 1]); if (s > bs + 1e-9) { bs = s; bc = i; } }
+      return bc;
+    }
+    var mid = best(pm, 10, Math.min(T, 120), false), raw = null;
+    if (mid + 10 <= T) { raw = best(pe, mid + 10, T, true); if (raw >= T - 5) raw = null; }
+    var end = raw, win = /^\s*([BW黑白])\s*\+/i.exec(String(result || "").replace(/^\s*黑/, "B").replace(/^\s*白/, "W"));
+    if (raw !== null && win) { var ld = lead[raw - 1]; if (Math.abs(ld) > 12 && (ld > 0) === (win[1].toUpperCase() === "B")) end = null; }
+    return { mid: mid, end: end, raw: raw, why: "" };
+  };
+})();
+
+function fenduanKey(m) {
+  "use strict";
+  var a = 0xdeadbeef, b = 0x41c6ce57, i, c;
+  for (i = 0; i < m.length; i++) { c = m.charCodeAt(i); a = Math.imul(a ^ c, 2654435761); b = Math.imul(b ^ c, 1597334677); }
+  a = Math.imul(a ^ (a >>> 16), 2246822507) ^ Math.imul(b ^ (b >>> 13), 3266489909);
+  b = Math.imul(b ^ (b >>> 16), 2246822507) ^ Math.imul(a ^ (a >>> 13), 3266489909);
+  return ("0000000" + (b >>> 0).toString(16)).slice(-8) + ("0000000" + (a >>> 0).toString(16)).slice(-8);
+}
+
+/* @@FENDUAN-END */
 const PH=["布局","中盤","官子"];
 /* 對局檢討標記失誤的門檻（失誤／大失誤）：布局 thF1／thF2（勝率掉 8%／15%）、中盤 thM1／thM2（15%／30%）、
    官子看目數 thE1／thE2（損失 2 目／5 目；棋譜沒有目數時退回勝率 th1／th2＝3%／8%）。
@@ -1098,8 +1253,12 @@ const rvbTxt=()=>RVB(1)===RVB(2)?`布局 ${RVB(0)}%、中盤和官子 ${RVB(1)}%
 /* 每局幾次大失著（ph 省略＝三個階段合計） */
 const bigPerGame=(L,ph)=>{if(!L.length)return null;let c=0;L.forEach(g=>{if(g.rbC)(ph==null?[0,1,2]:[ph]).forEach(p=>c+=g.rbC[p])});return c/L.length};
 const K10=()=>CFG.mt.indexOf(10)>=0?CFG.mt.indexOf(10):Math.min(1,CFG.mt.length-1);
-const phaseOf=n=>n<=CFG.p1?0:n<=CFG.p2?1:2;
-const PHR=()=>[`1–${CFG.p1} 手`,`${CFG.p1+1}–${CFG.p2} 手`,`${CFG.p2+1} 手以後`];
+/* 切點 cut＝[中盤第一手, 官子第一手或 0（沒有官子）]，存在每局的紀錄裡（rec.cut → raw.cut）。沒有切點的棋才用設定的手數 */
+const okCut=c=>Array.isArray(c)&&c.length===2&&Number.isInteger(c[0])&&Number.isInteger(c[1])&&c[0]>=2&&c[0]<=2000&&c[1]<=2000&&(c[1]===0||c[1]>c[0]);
+const cutP=c=>okCut(c)?[c[0]-1,c[1]?c[1]-1:1e9]:[CFG.p1,CFG.p2];
+const noEnd=(g,ph)=>ph===2&&!!g.raw&&okCut(g.raw.cut)&&!g.raw.cut[1];   /* 這局沒有進官子 */
+const phaseOf=(n,c)=>{const p=cutP(c);return n<=p[0]?0:n<=p[1]?1:2};
+const PHR=c=>{const p=cutP(c),e=p[1]<1e9;return[`1–${p[0]} 手`,e?`${p[0]+1}–${p[1]} 手`:`${p[0]+1} 手到最後`,e?`${p[1]+1} 手以後`:"這局沒有官子"]};
 /* 勝率損失會隨「下這手之前的形勢」大幅改變，所以依形勢帶分開看。
    帶由下子前的勝率決定，取與 50% 的距離，黑白兩方看都一樣。 */
 const BANDS=[
@@ -1255,7 +1414,7 @@ function decodeGame(r){
       w:w==null?null:w/10,score:sc==null?null:sc-32,rank:rk,srank:sv,
       best:c1p==="--"?null:c1p,bw:c1w,pw:wrv(r.a.substr(o+10,2)),cands});
   }
-  return frameRaw({file:"",sz:19,pb:r.b,pw:r.w,br:r.br,wr:r.wr,dt:r.d,evt:r.e,re:r.r,km:r.k,setup:[],moves,w0:null,pov:"B",evalBefore:true});
+  return frameRaw({file:"",sz:19,pb:r.b,pw:r.w,br:r.br,wr:r.wr,dt:r.d,evt:r.e,re:r.r,km:r.k,setup:[],moves,w0:null,pov:"B",evalBefore:true,cut:r.cut});
 }
 /* 応答が返らないと画面が「載入棋譜…」のまま固まるので、必ず時間切れを付ける */
 async function getJSON(url,ms,noCache){
@@ -1404,7 +1563,7 @@ function treeToRaw(root,file){
   const addSetup=n=>{["AB","AW"].forEach(k=>{(n.p[k]||[]).forEach(v=>{if(v&&v.length>=2)g.setup.push({p:v.slice(0,2),c:k==="AB"?"B":"W"})})})};
   addSetup(root);
   const w0=plainWR(r);if(w0)g.w0=w0.v;
-  let cur=root,guard=0;
+  let cur=root,guard=0;const fd=[];
   while(cur.ch.length&&guard++<5000){
     const nx=cur.ch[0],np=nx.p;
     let c=null,v=null;
@@ -1421,10 +1580,13 @@ function treeToRaw(root,file){
         if(w){mv.w=w.v;g.src[w.s]=(g.src[w.s]||0)+1;if(w.pov&&!g.pov)g.pov=w.pov}
         if(cur.ch.length>1){const a=cur.ch[1].p;const av=(a.B&&a.B[0])||(a.W&&a.W[0]);if(av&&av.length>=2)mv.best=av.slice(0,2)}
       }
+      let fj=null;if(an)try{fj=JSON.parse(C.slice(C.indexOf("{"),C.lastIndexOf("}")+1))}catch(e){}
+      fd.push({p:mv.p||"--",i:fj&&fj.i,pi:fj&&fj.pi,lead:fj&&Array.isArray(fj.s)?fj.s[1]:undefined});
       g.moves.push(mv);
     }else{addSetup(nx)}
     cur=nx;
   }
+  if(sz===19&&!g.setup.length&&g.moves.every((m,k)=>m.c===(k%2?"W":"B"))){const ct=fenduanCut(fd,g.re);if(ct.mid)g.cut=[ct.mid,ct.end||0]}
   return g.moves.length?frameRaw(g):null;
 }
 function decodeSGF(buf){
@@ -1493,7 +1655,7 @@ function toGame(raw,id,subj){
   const AB=BAND();
   for(let k=0;k<N;k++){
     const m=raw.moves[k];if(m.c!==sc)continue;
-    const p=phaseOf(k+1);
+    const p=phaseOf(k+1,raw.cut);
     /* 損失：在同一次搜尋裡，比較「最佳手的勝率」與「實戰手的勝率」 */
     const lv=(m.bw!=null&&m.pw!=null)?Math.max(0,sc==="B"?m.bw-m.pw:m.pw-m.bw):null;
     const d=lv;   /* 實戰手不在候選 5 手內時無法比較，該手不計入損失（與排行榜基準相同） */
@@ -2167,7 +2329,7 @@ function a4Sheet(){
     ["AI 吻合度（最佳手）",CV.sa==null?"—":Math.round(CV.sa)+"%",`前三選 ${CV.s3a==null?"—":Math.round(CV.s3a)+"%"} · 未考慮對手強弱`],
     ["大失著",noAI?"—":(bigPerGame(L)||0).toFixed(2)+" 次/局",noAI?"沒有逐手的 AI 分析":`勝率掉 ${rvbTxt()} 以上，平均每局的次數`]];
   /* 六項能力 */
-  const DS={OPx:"第 1–50 手",MGx:"第 51–150 手",EGx:"差 15 目以內的收官",Wx:"勝負未定時的失誤",T1x:"下出 AI 首選",Rt:"只看輸贏",s3f:"第 1–50 手",s3m:"第 51–150 手",s3e:"151 手起",K10a:"勝負未定時",sa:"AI 首選",s3a:"AI 前三選"};
+  const DS={OPx:"自動分段的布局",MGx:"自動分段的中盤",EGx:"差 15 目以內的收官",Wx:"勝負未定時的失誤",T1x:"下出 AI 首選",Rt:"只看輸贏",s3f:"自動分段的布局",s3m:"自動分段的中盤",s3e:"自動分段的官子",K10a:"勝負未定時",sa:"AI 首選",s3a:"AI 前三選"};
   const rows=AX.map(x=>{
     const v=CV[x.id],m=MI(x.id),r=rankOf(x.id,v,S.rkMin),qf=!!QLAB[x.id],rf=qf?qfRef(x.id):null,eb=x.id==="EGx"?egBest(CV):null;
     return `<tr><th scope="row">${x.lab}<small>${DS[x.id]||""}</small></th><td><b class="num">${qfMain(x.id,v,CV)}</b><small>${qf?qfSay(x.id,v,CV,1):m?esc(m.short||m.lab):""}${eb!=null?` · AI 最佳手 ${eb.toFixed(0)}%`:""}</small></td><td class="num nw">${rf?qfFmt(x.id,rf.avgV):"—"}</td><td class="num nw">${rf?qfFmt(x.id,rf.t10V):"—"}</td><td class="num nw">${r?`${r.rank} / ${r.n}`:"—"}</td><td class="nw">${r?`<span class="num">${posPct(r.pct)}</span><span class="a4pb"><u></u><i style="left:${((1-r.pct)*100).toFixed(1)}%"></i></span>`:"—"}</td><td class="nw">${r?a4T(TIER(r.pct)):"無名次"}</td></tr>`;
@@ -2483,7 +2645,7 @@ function trend3Panel(L){
 }
 /* 走勢畫的是 AI 最佳手吻合度（越高越好）。縱軸依實測值自動調整。 */
 function trendSVG(L,ph,click){
-  const a=[...L].reverse();if(!a.length)return "";
+  const a=[...L].reverse().filter(g=>ph==null||g.sr1[ph]!=null);if(!a.length)return "";   /* 沒有這個階段的局（例如沒有進官子）不畫，不然會變成 0% */
   const v=a.map(g=>ph==null?g.sr1All:g.sr1[ph]);
   const vv=v.filter(x=>x!=null);
   if(!vv.length)return "";
@@ -2555,7 +2717,7 @@ function vwHTML(pre,g,foot){
 function vwBind(pre,g,st,o={}){
   const max=g.len,q=id=>document.getElementById(pre+id);
   if(!q("Board"))return;
-  if(S[st]==null||S[st]>max)S[st]=Math.min(o.start!=null?o.start:CFG.p1,max);
+  if(S[st]==null||S[st]>max)S[st]=Math.min(o.start!=null?o.start:cutP(g.raw&&g.raw.cut)[0],max);
   const draw=()=>{
     const n=S[st],cands=nextCands(g,n);
     q("Bar").innerHTML=wrBar(g,n);
@@ -2564,7 +2726,7 @@ function vwBind(pre,g,st,o={}){
     q("Step").value=n;
     q("Out").textContent=`第 ${n} / ${max} 手`;
     const m=(g.mist||[]).find(x=>x.k+1===n);
-    q("Cap").innerHTML=`${PH[n?phaseOf(n):0]}${g.hasWR?"":" · "+capHTML(g,n)}${g.hasWR?` · 勝率 <span class="num">${g.wr[n].toFixed(1)}%</span>`:""}${m?` · <span style="color:var(--bad)">失著 −${m.drop}${MU(m)}</span>`:""}`;
+    q("Cap").innerHTML=`${PH[n?phaseOf(n,g.raw&&g.raw.cut):0]}${g.hasWR?"":" · "+capHTML(g,n)}${g.hasWR?` · 勝率 <span class="num">${g.wr[n].toFixed(1)}%</span>`:""}${m?` · <span style="color:var(--bad)">失著 −${m.drop}${MU(m)}</span>`:""}`;
   };
   const set=v=>{S[st]=Math.max(0,Math.min(max,v));draw()};
   q("Num").onchange=e=>{S.numMode=e.target.value;saveLS();draw()};
@@ -3920,10 +4082,11 @@ function distBar(r,t,dev,id){
 const QF={lam:{T1:2,W:2,OP:0.5,MG:0.5,EGt:1,EGq:1},live:{T1:0,W:0,OP:0.5,MG:0.5,EGt:1,EGq:1},bt0:0.05,opK:5};
 /* opK＝布局「吻合扣失誤」的分子分母各加幾手「全體平均水準」（手數少的人不會太極端） */
 /* 一局的特徵。mv＝decode 後的 moves：c 手番、p 座標（null＝虛手）、w 黑勝率（下這手之前）、score 黑目數差（下這手之前）、srank 實戰手在 AI 搜尋中的順位（1＝最善）。
-   B/W＝雙方各自的累計：nS/t1 有順位的手數／最善手數；nW/W 勝率 10–90% 時的手數／勝率損失合計；nE/e1 官子（151 手起）的手數／最善手數；
-   nQ/q 官子、目數差 15 目以內的手數／損失目數合計（每手 ±10 截斷）；mn/ma 第 1–50 手有 AI 順位的手數／吻合扣失誤的得分合計。op/mg＝黑方視角的布局（第 1→51 手前）與中盤（第 51→151 手前，提早結束用最後的評價），都 ±8 目截斷 */
-function qfGame(mv){
-  const N=mv.length,S0=()=>({nS:0,t1:0,nW:0,W:0,nE:0,e1:0,nQ:0,q:0,ma:0,mn:0}),o={B:S0(),W:S0(),op:null,mg:null};
+   B/W＝雙方各自的累計：nS/t1 有順位的手數／最善手數；nW/W 勝率 10–90% 時的手數／勝率損失合計；nE/e1 官子（自動分段）的手數／最善手數；
+   nQ/q 官子、目數差 15 目以內的手數／損失目數合計（每手 ±10 截斷）；mn/ma 布局有 AI 順位的手數／吻合扣失誤的得分合計。op/mg＝黑方視角的布局（第 1 手→中盤第一手前）與中盤（→官子第一手前，沒有官子用最後的評價）；切點 cut 是每局自動算的，都 ±8 目截斷 */
+function qfGame(mv,cut){
+  /* 沒有切點的局不算布局、中盤、官子（op、mg＝null，官子手數＝0） */
+  const N=mv.length,P1=cut?cut[0]-1:Infinity,P2=cut&&cut[1]?cut[1]-1:Infinity,S0=()=>({nS:0,t1:0,nW:0,W:0,nE:0,e1:0,nQ:0,q:0,ma:0,mn:0}),o={B:S0(),W:S0(),op:null,mg:null};
   const cl=(v,a,b)=>v<a?a:v>b?b:v;
   const wB=new Array(N+1).fill(null);for(let k=0;k<N;k++)wB[k]=mv[k].w;
   const anyW=wB.some(v=>v!=null);   /* 整局都沒有勝率資料時，失著不算（否則會變成「每手都沒損失」） */
@@ -3931,19 +4094,19 @@ function qfGame(mv){
   for(let k=1;k<=N;k++)if(wB[k]==null)wB[k]=wB[k-1];
   for(let k=0;k<N;k++){
     const m=mv[k],S=o[m.c];if(!m.p||!S)continue;
-    const bl=m.c==="B",eg=k+1>150;
+    const bl=m.c==="B",eg=k>=P2;
     if(m.srank!=null){S.nS++;if(m.srank===1)S.t1++;if(eg){S.nE++;if(m.srank===1)S.e1++}}
     const wb=cl(bl?wB[k]:100-wB[k],0,100),wa=cl(bl?wB[k+1]:100-wB[k+1],0,100);
     if(anyW&&wb>=10&&wb<=90){S.nW++;S.W+=Math.max(0,wb-wa)}
-    /* 布局的「吻合扣失誤」（第 1–50 手、有 AI 順位的手）：AI 首選 +2、第 2–3 選 +1；這手讓自己勝率掉 10／20／30 點以上 −2／−4／−6 */
-    if(k<50&&m.srank!=null){const d=anyW?wb-wa:0;S.ma+=(m.srank===1?2:m.srank===2||m.srank===3?1:0)-2*(d>=30?3:d>=20?2:d>=10?1:0);S.mn++}
+    /* 布局的「吻合扣失誤」（布局裡有 AI 順位的手）：AI 首選 +2、第 2–3 選 +1；這手讓自己勝率掉 10／20／30 點以上 −2／−4／−6 */
+    if(cut&&k<P1&&m.srank!=null){const d=anyW?wb-wa:0;S.ma+=(m.srank===1?2:m.srank===2||m.srank===3?1:0)-2*(d>=30?3:d>=20?2:d>=10?1:0);S.mn++}
     if(eg&&k+1<N){const sb=m.score,sa=mv[k+1].score;
       if(sb!=null&&sa!=null){const b=bl?sb:-sb,a=bl?sa:-sa;if(Math.abs(b)<=15){S.nQ++;S.q+=cl(b-a,-10,10)}}}
   }
   const last=k0=>{for(let k=N-1;k>=k0;k--)if(mv[k].score!=null)return mv[k].score;return null};
-  const s0=N>0?mv[0].score:null,s50L=N>50?mv[50].score:last(0),s50=N>50?mv[50].score:null,s150L=N>150?mv[150].score:(N>50?last(50):null);
-  if(s0!=null&&s50L!=null)o.op=cl(s50L-s0,-8,8);   /* 布局的目差和中盤一樣每局最多算 ±8 目（一盤大崩盤不會把平均拉走） */
-  if(N>50&&s50!=null&&s150L!=null)o.mg=cl(s150L-s50,-8,8);
+  const s0=N>0?mv[0].score:null,s50L=N>P1?mv[P1].score:last(0),s50=N>P1?mv[P1].score:null,s150L=N>P2?mv[P2].score:(N>P1?last(P1):null);
+  if(cut&&s0!=null&&s50L!=null)o.op=cl(s50L-s0,-8,8);   /* 布局的目差和中盤一樣每局最多算 ±8 目（一盤大崩盤不會把平均拉走） */
+  if(N>P1&&s50!=null&&s150L!=null)o.mg=cl(s150L-s50,-8,8);
   return o;
 }
 /* 一方的數字（越大越好）與手數 */
@@ -3991,7 +4154,7 @@ function qfVals(L){
     const row=qfRow(g.opp);if(!row)continue;
     /* 內建資料庫＝黑視角、下這手之前的評價，直接用；自行載入的 SGF 可能是「下完之後」或別的視角，改用 toGame 對齊過的勝率 */
     const r0=g.raw,nat=r0.evalBefore&&r0.pov==="B";
-    const f=nat?(r0._qf||(r0._qf=qfGame(r0.moves))):(g._qf||(g._qf=qfGame(r0.moves.map((m,k)=>Object.assign({},m,{w:g.c==="B"?g.wr[k]:100-g.wr[k]})))));
+    const f=nat?(r0._qf||(r0._qf=qfGame(r0.moves,r0.cut))):(g._qf||(g._qf=qfGame(r0.moves.map((m,k)=>Object.assign({},m,{w:g.c==="B"?g.wr[k]:100-g.wr[k]})),r0.cut)));
     const gx={};
     for(const k in col){if(k==="W"&&!g.hasWR)continue;const t=row[ix[col[k]]];if(t==null)continue;const q=qfPair(f,g.c,k);if(!q)continue;const w=q[1],x=q[0]+t,a=acc[k];a[0]+=w*x;a[1]+=w;a[2]+=w*w;a[3]+=w*w*x;a[4]+=w*w*x*x;a[5]++;gx[k]=[w,x]}
     if(gx.EGt&&gx.EGq){const[w1,x1]=gx.EGt,[w2,x2]=gx.EGq,ww=w1*w2;cr[0]+=ww*x1*x2;cr[1]+=ww*x1;cr[2]+=ww*x2;cr[3]+=ww}
@@ -4083,8 +4246,8 @@ function qfFmt(id,v,short){
 }
 /* 大數字下面那一行：不看說明也知道是什麼（[窄版, 寬版]） */
 const QLAB={
-  OPx:["每局比平均多賺幾目（1–50 手）","布局（第 1–50 手）每局比平均棋士多賺幾目"],
-  MGx:["每局比平均多賺幾目（51–150 手）","中盤（第 51–150 手）每局比平均棋士多賺幾目"],
+  OPx:["布局每局比平均多賺幾目","布局（自動分段）每局比平均棋士多賺幾目"],
+  MGx:["中盤每局比平均多賺幾目","中盤（自動分段）每局比平均棋士多賺幾目"],
   EGx:["每手比平均多賺幾目（收官）","收官（雙方差 15 目以內）時，每下一手比平均棋士多賺幾目"],
   Wx:["每手勝率掉多少（越少越好）","勝負未定時，每下一手勝率平均掉多少，越少越好"],
   T1x:["和 AI 首選的一致程度（考慮對手後）","下出 AI 第一選擇的比例，依對手強弱調整後的分數"],
@@ -4098,7 +4261,7 @@ function qfSay(id,v,V,short){
   if(id==="OPx"&&OPNEW())v=V&&V.OPm!=null?V.OPm:null;
   if(v==null)return L[short?0:1];
   switch(id){
-    case "OPx":case "MGx":{const d=v-qfC(id==="OPx"&&OPNEW()?"OPm":id),ph=id==="OPx"?"布局（第 1–50 手）":"中盤（第 51–150 手）";
+    case "OPx":case "MGx":{const d=v-qfC(id==="OPx"&&OPNEW()?"OPm":id),ph=id==="OPx"?"布局（自動分段）":"中盤（自動分段）";
       return short?`每局比平均${d>=0?"多":"少"}賺 ${n(d,1)} 目`:`${ph}每局比平均棋士${d>=0?"多":"少"}賺 ${n(d,1)} 目`}
     case "Wx":return short?`每手勝率平均掉 ${n(v,2)}%`:`勝負未定時，每下一手勝率平均掉 ${n(v,2)}%（越少越好）`;
     case "T1x":return short?`考慮對手後 ${v.toFixed(1)}%`:`下出 AI 第一選擇的比例，依對手強弱調整後是 ${v.toFixed(1)}%`;
@@ -4121,9 +4284,9 @@ function qfMain(id,v,V){
   return qfFmt(id,v);
 }
 const QDESC={
-  OPx:"布局（第 1–50 手）：每局比平均棋士多賺幾目（已考慮對手強弱；每局最多算 ±8 目；20 局以上棋士的平均＝0）。名次、評價是這個目數和「吻合扣失誤」（AI 首選 +2、前三選 +1、勝率掉 10 點以上扣分）一起評價的，比只看目數穩定",
-  MGx:"中盤（第 51–150 手）：每局比平均棋士多賺幾目（已考慮對手強弱；20 局以上棋士的平均＝0）",
-  EGx:"官子（151 手起）：雙方差 15 目以內時，每下一手比平均棋士多賺幾目（＝少虧幾目）（已考慮對手強弱；20 局以上棋士的平均＝0）。名次是這個數字和收官時下出 AI 最佳手的比例一起評價的",
+  OPx:"布局（自動分段）：每局比平均棋士多賺幾目（已考慮對手強弱；每局最多算 ±8 目；20 局以上棋士的平均＝0）。名次、評價是這個目數和「吻合扣失誤」（AI 首選 +2、前三選 +1、勝率掉 10 點以上扣分）一起評價的，比只看目數穩定",
+  MGx:"中盤（自動分段）：每局比平均棋士多賺幾目（已考慮對手強弱；20 局以上棋士的平均＝0）",
+  EGx:"官子（自動分段）：雙方差 15 目以內時，每下一手比平均棋士多賺幾目（＝少虧幾目）（已考慮對手強弱；20 局以上棋士的平均＝0）。名次是這個數字和收官時下出 AI 最佳手的比例一起評價的",
   Wx:"失著：勝負未定（勝率 10–90%）時，每下一手勝率平均掉多少（越少越好）",
   T1x:"AI 一致度：下出 KataGo 第一選擇的比例，再依對手強弱調整後的分數（碰到強的對手會加分，所以和實際的 AI 吻合度不同）",
   Rt:"等級分：只看勝負，對手越強、贏的分量越重（1500＝20 局以上棋士的平均）"};
@@ -4346,10 +4509,10 @@ function bandPanel(L){
 const RKSET=[
   {id:"Rt",nm:"等級分",sh:"只看輸贏的實力分數",d:"只看輸贏算出的實力分數。贏了強的對手加得多、輸給弱的對手扣得多（平均棋士＝1500）",good:"越高越強",u:""},
   {id:"T1x",nm:"AI 一致度",sh:"和 AI 首選的一致程度",d:"下出 AI 第一選擇的比例，再依對手強弱調整後的分數（碰到強的對手會加分，所以和實際的「AI 吻合度」不同）",good:"越高越強",u:""},
-  {id:"MGx",nm:"中盤",sh:"中盤每局多賺幾目",d:"中盤（第 51–150 手）每局比平均棋士多賺幾目",good:"越多越強",u:"目／局"},
+  {id:"MGx",nm:"中盤",sh:"中盤每局多賺幾目",d:"中盤（自動分段）每局比平均棋士多賺幾目",good:"越多越強",u:"目／局"},
   {id:"Wx",nm:"失著",sh:"每手勝率掉多少",d:"勝負未定（勝率 10–90%）時，每下一手勝率平均掉多少（依對手強弱調整）",good:"越少越強",u:"每手"},
   {id:"EGx",nm:"官子",sh:"收官每手多賺幾目",d:"收官（雙方差 15 目以內）時每手比平均棋士多賺幾目，再加上下出 AI 最佳手的比例一起評價",good:"越多越強",u:"目／手・最佳手"},
-  {id:"OPx",nm:"布局",sh:"布局每局多賺幾目",d:"布局（第 1–50 手）每局比平均棋士多賺幾目，再加上和 AI 的吻合度、失誤一起評價",good:"越多越強",u:"目／局"},
+  {id:"OPx",nm:"布局",sh:"布局每局多賺幾目",d:"布局（自動分段）每局比平均棋士多賺幾目，再加上和 AI 的吻合度、失誤一起評價",good:"越多越強",u:"目／局"},
   {id:"win",nm:"勝率",sh:"贏棋的比例（參考）",d:"贏棋的比例。不管對手強弱，只供參考",good:"越高越好",u:""}
 ];
 const rkSet=()=>RANK?RKSET.filter(x=>RANK.idx[x.id]!=null):[];
@@ -4464,7 +4627,7 @@ function prkBuild(){
     if(S.col!=="all")L=L.filter(x=>x.c===S.col);
     if(!L.length)return;
     const gl=L.map(x=>{const G=x.G;used.add(G);
-      if(!G.raw){const mv=rbDecode(G.r);G.raw={moves:[],pb:G.r.b,pw:G.r.w,evalBefore:true,pov:"B",_qf:qfGame(mv)};G.hw=mv.some(m=>m.w!=null)}
+      if(!G.raw){const mv=rbDecode(G.r);G.raw={moves:[],pb:G.r.b,pw:G.r.w,evalBefore:true,pov:"B",_qf:qfGame(mv,G.r.cut),cut:G.r.cut};G.hw=mv.some(m=>m.w!=null)}
       return{raw:G.raw,sz:19,c:x.c,opp:x.opp,win:G.win==null?null:G.win===x.c,hasWR:G.hw}});
     const v=qfVals(gl),row=new Array(K.length).fill(null),dec=gl.filter(g=>g.win!=null);
     row[0]=nm;row[1]=gl.length;
@@ -4959,7 +5122,7 @@ async function openFound(row,side){
    ============================================================ */
 /* 對局檢討：一頁，上面切換布局／中盤／官子（S.rvPh）。舊的「官子研究」頁（ed）也導到這裡 */
 const PAGE_OF=["md","md","md"];
-function firstMove(g,ph){const m=g.mist.find(x=>x.ph===ph);return m?m.k+1:Math.min(g.len,[1,CFG.p1+1,CFG.p2+1][ph])}
+function firstMove(g,ph){const m=g.mist.find(x=>x.ph===ph);const p=cutP(g.raw&&g.raw.cut);return m?m.k+1:Math.min(g.len,[1,p[0]+1,p[1]+1][ph])}
 function openGame(id,ph){S.game=id;S.rvPh=ph;const g=GAMES.find(x=>x.id===id);if(g)S.move=firstMove(g,ph);go("md")}
 function goPhase(p){
   const L=gs();
@@ -4969,7 +5132,7 @@ function goPhase(p){
 function renderPH(ph){
   const el=document.getElementById("page-md");
   /* 上方的階段切換 */
-  const phSel=`<section class="panel" style="padding:12px 18px"><div class="toprow"><h2>對局檢討</h2><span class="segw"><span class="seglab">看哪個階段</span>${segHTML("rvPh",ph,[0,1,2].map(i=>[i,`${PH[i]}（${PHR()[i]}）`]))}</span></div></section>`;
+  const phSel=`<section class="panel" style="padding:12px 18px"><div class="toprow"><h2>對局檢討</h2><span class="segw"><span class="seglab">看哪個階段</span>${segHTML("rvPh",ph,[0,1,2].map(i=>[i,PH[i]]))}</span></div></section>`;
   const bindPh=()=>el.querySelectorAll("#rvPh button").forEach(b=>b.onclick=()=>{S.rvPh=+b.dataset.v;const g0=GAMES.find(x=>x.id===S.game);if(g0)S.move=firstMove(g0,S.rvPh);renderPH(S.rvPh)});
   if(!GAMES.length){el.innerHTML=emptyPanel(DSERR||"選擇研究對象，或載入 SGF 棋譜。");bindEmpty(el);return}
   const L=gs();
@@ -4978,9 +5141,9 @@ function renderPH(ph){
   const g=GAMES.find(x=>x.id===S.game);
   const ps=phaseStats(L),p=ps[ph],others=ps.filter(x=>x.p!==ph);
   const worstG=[...L].sort((a,b)=>(b.loss[ph]||0)-(a.loss[ph]||0))[0];
-  const R=PHR();
+  const R=PHR(g.raw.cut);
   const lst=L.map(x=>{const cnt=x.mist.filter(m=>m.ph===ph).length;
-    return `<button class="row ${x.id===g.id?"on":""}" data-game="${x.id}" style="grid-template-columns:minmax(0,1fr) auto"><span style="display:flex;gap:6px;align-items:center;min-width:0">${stoneI(x.c)}<span class="ell"><span class="num sub">${fmtS(x.date)}</span><br>vs ${esc(x.opp)}<br><span class="sub">−${thL(ph)} ${cnt} 手 · 損失 ${x.loss[ph]==null?"—":fx(x.loss[ph],2)+"%／手"}</span></span></span><span class="${x.win===true?"res-w":x.win===false?"res-l":"sub"}" style="font-size:12px">${esc(x.res)}</span></button>`}).join("");
+    return `<button class="row ${x.id===g.id?"on":""}" data-game="${x.id}" style="grid-template-columns:minmax(0,1fr) auto"><span style="display:flex;gap:6px;align-items:center;min-width:0">${stoneI(x.c)}<span class="ell"><span class="num sub">${fmtS(x.date)}</span><br>vs ${esc(x.opp)}<br><span class="sub">${noEnd(x,ph)?"這局沒有官子":`−${thL(ph)} ${cnt} 手 · 損失 ${x.loss[ph]==null?"—":fx(x.loss[ph],2)+"%／手"}`}</span></span></span><span class="${x.win===true?"res-w":x.win===false?"res-l":"sub"}" style="font-size:12px">${esc(x.res)}</span></button>`}).join("");
   const mis=g.mist.filter(m=>m.ph===ph);
   const PQ=phaseQ(L),pid=PQID[ph],k10=K10(),rq=phaseRank(ps,L,ph);
   el.innerHTML=phSel+`<section class="kpis">
@@ -4989,7 +5152,7 @@ function renderPH(ph){
     <div class="kpi"><div class="l">每局標記的失誤</div><div class="v num">${p.m.toFixed(1)} <span style="font-size:15px;color:var(--muted)">/ ${p.big.toFixed(1)}</span></div><div class="s">${thTxt(ph)}</div></div>
     <div class="kpi"><div class="l">${PH[ph]}最差的一局</div><div class="v num" style="font-size:20px">${fmtS(worstG.date)}</div><div class="s">vs ${esc(worstG.opp)} · ${fx(worstG.loss[ph],2)}%／手</div></div>
   </section>
-  <section class="panel"><div class="panel-h"><h2>${PH[ph]} AI 吻合度（最佳手）走勢</h2><p>${R[ph]} · 舊 → 新 · 越高越好 · 點擊圓點開啟該局</p></div>${trendSVG(L,ph,true)}
+  <section class="panel"><div class="panel-h"><h2>${PH[ph]} AI 吻合度（最佳手）走勢</h2><p>每局自動分段${ph===2&&L.some(x=>noEnd(x,2))?`（${L.filter(x=>noEnd(x,2)).length} 局沒有官子，不畫）`:""} · 舊 → 新 · 越高越好 · 點擊圓點開啟該局</p></div>${trendSVG(L,ph,true)}
     <div class="legend"><span><span class="chip" style="background:var(--good);border-radius:50%"></span>勝</span><span><span class="chip" style="background:var(--bad);border-radius:50%"></span>負</span><span>外框：目前選擇的對局</span></div></section>
   <section class="panel"><div class="panel-h"><h2>${PH[ph]}（${R[ph]}）逐手檢討</h2><p>${fmtD(g.date)} · vs ${esc(g.opp)}${g.oppRank?" "+esc(g.oppRank):""}${g.evt?" · "+esc(g.evt):""} · ${who()}${g.c==="B"?"執黑":"執白"} · <span class="${g.win===true?"res-w":g.win===false?"res-l":"sub"}">${esc(g.res)}</span></p></div>
   <div class="vw-layout"><div class="list gamelist" aria-label="對局列表">${lst}</div>
@@ -5007,7 +5170,7 @@ function renderPH(ph){
   el.querySelectorAll("[data-game]").forEach(b=>b.onclick=()=>openGame(+b.dataset.game,ph));
   el.querySelectorAll("[data-tg]").forEach(c=>c.onclick=()=>openGame(+c.dataset.tg,ph));
   const mistEl=document.getElementById("vwMist");
-  mistEl.innerHTML=mis.length?mis.map(m=>`<button class="row" data-mv="${m.k+1}"><span class="num">第 ${m.k+1} 手</span><span class="sub num">${coordName(g.moves[m.k].p,g.sz)}</span><span class="num" style="color:var(--bad)">−${m.drop}${MU(m)}${m.drop>=BIG(m)?" · 大失誤":""}${m.rec&&S.showRec?` <span class="sub" style="color:var(--muted)">→ ${coordName(m.rec,g.sz)}</span>`:""}</span></button>`).join(""):`<p class="sub">${g.hasWR?"這局的"+PH[ph]+"沒有符合的著手。":"這局沒有勝率資料。"}</p>`;
+  mistEl.innerHTML=mis.length?mis.map(m=>`<button class="row" data-mv="${m.k+1}"><span class="num">第 ${m.k+1} 手</span><span class="sub num">${coordName(g.moves[m.k].p,g.sz)}</span><span class="num" style="color:var(--bad)">−${m.drop}${MU(m)}${m.drop>=BIG(m)?" · 大失誤":""}${m.rec&&S.showRec?` <span class="sub" style="color:var(--muted)">→ ${coordName(m.rec,g.sz)}</span>`:""}</span></button>`).join(""):`<p class="sub">${noEnd(g,ph)?"這局沒有進官子，中盤算到最後一手。":g.hasWR?"這局的"+PH[ph]+"沒有符合的著手。":"這局沒有勝率資料。"}</p>`;
   mistEl.querySelectorAll("[data-mv]").forEach(b=>b.onclick=()=>{S.move=+b.dataset.mv;drawVW(ph)});
   document.getElementById("vwNum").onchange=e=>{S.numMode=e.target.value;saveLS();drawVW(ph)};
   document.getElementById("vwRec").onchange=e=>{S.showRec=e.target.checked;saveLS();drawVW(ph)};
@@ -5033,7 +5196,7 @@ function drawVW(ph){
   document.getElementById("vwStep").value=n;
   document.getElementById("vwLeg").innerHTML=candLegend(cands.length>0);
   const sc=cur&&cur.score!=null?` · 目數差 ${(g.c==="B"?cur.score:-cur.score)>=0?"+":""}${(g.c==="B"?cur.score:-cur.score)}`:"";
-  document.getElementById("vwOut").innerHTML=`第 ${n} / ${g.len} 手 · ${PH[n?phaseOf(n):0]}${g.hasWR?"":" · "+capHTML(g,n)}${g.hasWR?` · 勝率 ${g.wr[n].toFixed(1)}%`:""}${sc}`;
+  document.getElementById("vwOut").innerHTML=`第 ${n} / ${g.len} 手 · ${PH[n?phaseOf(n,g.raw&&g.raw.cut):0]}${g.hasWR?"":" · "+capHTML(g,n)}${g.hasWR?` · 勝率 ${g.wr[n].toFixed(1)}%`:""}${sc}`;
   const c=document.getElementById("vwCall");
   const rk=cur==null?"":cur.srank===1?"AI 的最佳手":cur.srank>=2?`AI 讀完後排第 ${cur.srank}`:cur.srank===0?"不在 AI 的前 5 手內":"";
   if(m){
@@ -5054,11 +5217,11 @@ function wrSVG(g,n,ph){
   const W=600,H=170,pl=30,pr=10,pt=8,pb=20;
   const X=k=>pl+k*(W-pl-pr)/Math.max(1,g.len),Y=v=>pt+(100-v)*(H-pt-pb)/100;
   let h=`<svg viewBox="0 0 ${W} ${H}" class="graph" style="cursor:crosshair" role="img" aria-label="勝率變化圖，點擊可跳到該手">`;
-  const rg=[[0,CFG.p1],[CFG.p1,CFG.p2],[CFG.p2,g.len]][ph];
+  const cp=cutP(g.raw&&g.raw.cut),rg=[[0,cp[0]],[cp[0],cp[1]],[cp[1],g.len]][ph];
   const a=Math.min(rg[0],g.len),b=Math.min(rg[1],g.len);
   if(b>a)h+=`<rect x="${X(a)}" y="${pt}" width="${X(b)-X(a)}" height="${H-pt-pb}" fill="var(--band${ph})"/>`;
   [0,50,100].forEach(v=>h+=`<line x1="${pl}" x2="${W-pr}" y1="${Y(v)}" y2="${Y(v)}" stroke="var(--line)" ${v===50?'stroke-dasharray="3 3"':""}/><text x="${pl-5}" y="${Y(v)+4}" text-anchor="end" font-size="10" fill="var(--faint)" font-family="IBM Plex Mono,monospace">${v}</text>`);
-  [CFG.p1,CFG.p2].forEach(k=>{if(k<g.len)h+=`<text x="${X(k)}" y="${H-5}" text-anchor="middle" font-size="10" fill="var(--faint)" font-family="IBM Plex Mono,monospace">${k}</text>`});
+  cp.forEach(k=>{if(k<g.len)h+=`<text x="${X(k)}" y="${H-5}" text-anchor="middle" font-size="10" fill="var(--faint)" font-family="IBM Plex Mono,monospace">${k}</text>`});
   if(g.hasWR){
     h+=`<polyline points="${g.wr.map((v,k)=>X(k)+","+Y(v)).join(" ")}" fill="none" stroke="var(--accent)" stroke-width="1.5"/>`;
     g.mist.forEach(m=>h+=`<circle cx="${X(m.k+1)}" cy="${Y(g.wr[m.k+1])}" r="${m.drop>=BIG(m)?4.5:3.2}" fill="${m.ph===ph?"#D2463A":"var(--faint)"}" opacity="${m.ph===ph?1:.5}"><title>第 ${m.k+1} 手 −${m.drop}${MU(m)}</title></circle>`);
@@ -5216,7 +5379,7 @@ function sgfToRecs(text, opts) {
       while ((m = rx.exec(head))) cands.push({ p: gtpToPt(m[1]), n: +m[2], w: +m[3] });
     }
     if (!s.length) return null;
-    return { s: s, c: cands };
+    return { s: s, c: cands, i: j && j.i, pi: j && j.pi };
   }
 
   /* ---------- 標頭 ---------- */
@@ -5387,10 +5550,14 @@ function sgfToRecs(text, opts) {
       out += act ? e2(clamp(rnd(act.w * 10), 0, 1000)) : "__";
       A += out;
     });
-    return {
+    var rec = {
       d: D.d, b: b, w: w, br: clean(one("BR")), wr: clean(one("WR")), e: ev, r: res, k: km,
       m: M, v: V, s: S, q: Q, sr: SR, a: A, n: mv.length
     };
+    /* 自動分段：只有這裡看得到形勢判斷（i、pi），所以切點在這裡算好存起來 */
+    var ct = fenduanCut(mv.map(function (x) { return { p: x.p, i: x.an && x.an.i, pi: x.an && x.an.pi, lead: x.an ? x.an.s[1] : undefined }; }), res);
+    if (ct.mid) rec.cut = [ct.mid, ct.end || 0]; else warn.push("這局不能自動分段：" + ct.why + "。");
+    return rec;
   }
 
   if (typeof text !== "string") fail("PARSE", "讀不到檔案內容。");
@@ -5582,7 +5749,7 @@ function rbCollect(shards,open){
 
 /* rank.py：棋士ごとの全期間集計 → {min,std,mth,n,k,p}。games＝shard record の配列（rank.py と同じ順序なら完全一致） */
 function rbRankBase(games){
-  const D=rbDec(),MIN=1,P1=50,P2=150,HALF=[0,10,20,30,40],NB=5,KBAND=40,MTH=[3,5,8,10,15,20,30,50],NT=MTH.length;
+  const D=rbDec(),MIN=1,HALF=[0,10,20,30,40],NB=5,KBAND=40,MTH=[3,5,8,10,15,20,30,50],NT=MTH.length;
   /* dec2(s[i:i+2])：2 文字そろわない・アルファベット外は None、100.0 を超えたら None */
   const dec2=(s,i)=>{if(s.length<i+2)return null;const a=D[s.charCodeAt(i)],b=D[s.charCodeAt(i+1)];if(!(a>=0&&b>=0))return null;const v=(a*64+b)/10;return v>100?null:v};
   const z3=()=>[0,0,0];
@@ -5591,7 +5758,7 @@ function rbRankBase(games){
   const st=new Map(),get=nm=>{let s=st.get(nm);if(!s){s=blank();st.set(nm,s)}return s};
   for(const g of games){
     const mw=/^([BW])\s*\+/i.exec(String(g.r==null?"":g.r).trim()),winner=mw?mw[1].toUpperCase():null;
-    const n=g.n,q=g.q,a=g.a,v=g.v,sr=g.sr==null?"":g.sr;
+    const n=g.n,q=g.q,a=g.a,v=g.v,sr=g.sr==null?"":g.sr,P1=g.cut?g.cut[0]-1:50,P2=g.cut?(g.cut[1]?g.cut[1]-1:Infinity):150;
     const V=new Array(n),BW=new Array(n),PW=new Array(n);
     for(let k=0;k<n;k++){V[k]=dec2(v,k*2);BW[k]=dec2(a,k*12+2);PW[k]=dec2(a,k*12+10)}
     for(let side=0;side<2;side++){
@@ -5651,7 +5818,7 @@ function rbRankBase(games){
     rows.push(r);
   });
   rows.sort((x,y)=>y[1]-x[1]);   /* 安定ソート（ES2019）＝ Python の sort(key=-g) */
-  return{min:MIN,std:{p1:P1,p2:P2},mth:MTH,n:rows.length,k:keys,p:rows};
+  return{min:MIN,std:{auto:1},mth:MTH,n:rows.length,k:keys,p:rows};
 }
 
 /* q_gen.js：扣除對手強度的 12 欄（Rt,T1x,Wx,OPx,MGx,EGx,EGt,EGq,θT1,θW,OPm,OPa）與 rank.qf。
@@ -5660,8 +5827,8 @@ function rbRankBase(games){
    回傳 {cols:{棋士名→[10 個值]}, qf:{gen,mu,anchor,eg,cv}, info:{cg,sweeps,maxChange}} */
 function rbQF(games,Q,gen){
   /* 同名二人の対局は除く（q_gen.js・qfVals と同じ） */
-  const G=[];for(const r of games)if(r.b!==r.w)G.push({b:r.b,w:r.w,win:rbWinner(r.r),mv:rbDecode(r)});
-  const F=G.map(g=>Q.qfGame(g.mv));
+  const G=[];for(const r of games)if(r.b!==r.w)G.push({b:r.b,w:r.w,win:rbWinner(r.r),mv:rbDecode(r),cut:r.cut});
+  const F=G.map(g=>Q.qfGame(g.mv,g.cut));
   const names=new Set();G.forEach(g=>{names.add(g.b);names.add(g.w)});
   const info={cg:{}};
   /* 對手補正（pair）：(Lap_w + λI)(θ−μ) = b を CG で解く */
@@ -6542,6 +6709,7 @@ function upPanel(){
   </section>`;
 }
 function bindUp(el){
+  const uc=el.querySelector("#upCut");if(uc)uc.onchange=()=>{const f=uc.files[0];uc.value="";upCutFill(f)};
   const rk=el.querySelector("#upRank");if(rk)rk.onclick=()=>upRankOnly();
   bindDZ(el.querySelector("#upSec"),el.querySelector("#upDrop"),upTake);
   const c=el.querySelector("#upClr");if(c)c.onclick=()=>{UP.items=[];UP.reg=Object.create(null);UP.src=Object.create(null);UP.msg="";UP.err="";UP.filter="all";UP.more=150;UP.chkGen=(UP.chkGen||0)+1;UP.chk=0;UP.chkMiss=0;renderDT()};
@@ -6608,6 +6776,38 @@ async function upRankOnly(){
     upSet("重算全部棋士的排名（畫面會暫停，請不要關閉）…");await new Promise(r=>setTimeout(r,80));
     await upPublishRank(art,shards);UP.msg="排名與各項指標已重新計算。其他人重新整理畫面後就會看到。";UP.msg+=await meAuto(shards,upSet);syncHeader();
   }catch(e){UP.err=upErr(e)}
+  window.removeEventListener("beforeunload",guard);UP.busy=false;UP.prog="";renderDT();
+}
+/* 舊棋補切點：讀 fenduan_table.json（{t:{鍵:[中盤,官子或0]}}，鍵＝fenduanKey(rec.m)），先算給管理者看，按確定才寫入。
+   只加 cut 欄位，其他欄位不動；做到一半斷線可以再按一次，已經補好的不會重寫 */
+async function upCutFill(file){
+  if(UP.busy||UP.parsing>0||!file)return;
+  const art=ROLE.admin?FS.store:null;
+  if(!art){UP.err="只有管理者帳號可以改動資料庫。";renderDT();return}
+  UP.busy=true;UP.err="";UP.msg="";renderDT();
+  const guard=e=>{e.preventDefault();e.returnValue="";return ""};window.addEventListener("beforeunload",guard);
+  try{
+    const tb=JSON.parse(await file.text());if(!tb||!tb.t||typeof tb.t!=="object")throw new Error("這不是切點表（fenduan_table.json）");
+    upSet("讀入資料庫…");const shards=await loadAllShards((d,n)=>upSet(`讀入資料庫… ${d}/${n}`));
+    const hit=new Set(),miss=new Map(),chg={};
+    shards.forEach((L,s)=>{let c=false;const N=L.map(r=>{const t=tb.t[fenduanKey(r.m)],k=rbKey(r);
+      if(!okCut(t)){if(!okCut(r.cut))miss.set(k,r);return r}
+      hit.add(k);if(r.cut&&r.cut[0]===t[0]&&r.cut[1]===t[1])return r;c=true;return Object.assign({},r,{cut:[t[0],t[1]]})});if(c)chg[s]=N});
+    const ids=Object.keys(chg),ms=[...miss.values()];
+    if(!ids.length&&!ms.length){UP.msg="全部對局都已經有切點，沒有改動。";throw null}
+    if(!await uiConfirm(`切點表對到 ${hit.size} 局，對不到 ${ms.length} 局。\n${ms.length?"對不到的（最多列 30 局）：\n"+ms.slice(0,30).map(r=>`${r.d} ${r.b} vs ${r.w}`).join("\n")+"\n":""}\n要寫入 ${ids.length} 個資料檔，寫完會重算排名。請先確定已經做過「備份」。`,{ok:"寫入切點"})){UP.msg="沒有寫入任何資料。";throw null}
+    const now=new Date(),stamp="c"+now.toISOString().replace(/\D/g,"").slice(0,14);
+    for(let i=0;i<ids.length;i+=5){
+      const g=ids.slice(i,i+5),files={},nIndex=Object.assign({},INDEX,{fv:Object.assign({},INDEX.fv||{})});
+      g.forEach(s=>{files["data/s"+s+".json"]=JSON.stringify({g:chg[s]});nIndex.fv["s"+s+".json"]=stamp});files["data/index.json"]=JSON.stringify(nIndex);
+      upSet(`寫入切點… ${Math.min(i+5,ids.length)}/${ids.length}`);await dbPublish(art,files,"",upSet);
+      INDEX=nIndex;UP.fresh=Object.assign({},UP.fresh||{});g.forEach(s=>{shards[+s]=chg[s];SHARDS.set(+s,chg[s]);UP.fresh[s]=chg[s]});
+    }
+    upSet("重算全部棋士的排名（畫面會暫停，請不要關閉）…");await new Promise(r=>setTimeout(r,80));
+    await upPublishRank(art,shards);CMP.clear();
+    UP.msg=`已補上 <b>${hit.size}</b> 局的切點，排名已重算。${ms.length?`還有 ${ms.length} 局沒有切點。`:""}`;UP.msg+=await meAuto(shards,upSet);
+    if(S.subject&&MODE==="data"){await loadPlayer(S.subject);rebuild()}syncHeader();
+  }catch(e){if(e)UP.err=e.code?upErr(e):"補切點失敗："+(e.message||e)}
   window.removeEventListener("beforeunload",guard);UP.busy=false;UP.prog="";renderDT();
 }
 const upErr=e=>{const c=e&&e.code;
@@ -6746,7 +6946,7 @@ function privClean(x){
   for(const k of REC_K)if(typeof r[k]!=="string")return null;
   if(!/^\d{4}-\d{2}-\d{2}$/.test(r.d)||r.m.length!==2*n||r.v.length!==2*n||r.s.length!==n||r.q.length!==n||r.a.length!==12*n||(r.sr.length&&r.sr.length!==n))return null;
   if([r.b,r.w,r.br,r.wr,r.e,r.r,r.k].some(t=>t.length>200)||!r.b.trim()||!r.w.trim())return null;
-  const rec={};REC_K.forEach(k=>rec[k]=r[k]);rec.n=n;
+  const rec={};REC_K.forEach(k=>rec[k]=r[k]);rec.n=n;if(okCut(r.cut))rec.cut=[r.cut[0],r.cut[1]];
   return{id:privId(rec),rec,file:String(x.file||"").slice(0,200),at:String(x.at||"").slice(0,20)};
 }
 const devMsg=e=>{const n=e&&e.name;return n==="QuotaExceededError"?"瀏覽器的儲存空間不足":n==="SecurityError"||n==="InvalidStateError"?"這個瀏覽器不允許儲存（可能是私密瀏覽模式）":((e&&e.message)||"瀏覽器儲存失敗")};
@@ -7173,8 +7373,8 @@ function dtSet(){
     <label>官子：損失幾目算大失誤<input type="number" id="setThE2" min="1" max="30" step="0.5" value="${CFG.thE2}"></label>
     <label>官子（棋譜沒有目數時）：勝率掉幾 %<input type="number" id="setTh1" min="0.5" max="50" step="0.5" value="${CFG.th1}"></label>
     <label>同上，掉幾 % 算大失誤<input type="number" id="setTh2" min="1" max="80" step="0.5" value="${CFG.th2}"></label>
-    <label>布局到第幾手<input type="number" id="setP1" min="10" max="120" step="1" value="${CFG.p1}"></label>
-    <label>中盤到第幾手<input type="number" id="setP2" min="40" max="300" step="1" value="${CFG.p2}"></label>
+    <label>布局到第幾手（只用在不能自動分段的棋）<input type="number" id="setP1" min="10" max="120" step="1" value="${CFG.p1}"></label>
+    <label>中盤到第幾手（只用在不能自動分段的棋）<input type="number" id="setP2" min="40" max="300" step="1" value="${CFG.p2}"></label>
     <label>勝率損失的形勢帶<select id="setBand">${BANDS.map(b=>`<option value="${b.id}">${b.lab}${b.rank?"":"（順位對象外）"}</option>`).join("")}</select></label>
     <label>勝率視角（只影響自行載入的 SGF）<select id="setPov"><option value="auto">自動判斷</option><option value="B">黑棋視角</option><option value="W">白棋視角</option><option value="mover">剛落子者視角</option></select></label>
   </div>
@@ -7268,7 +7468,9 @@ function renderAD(){
     <p style="margin-top:10px">${DEL.busy?`<span class="sub">刪除或復原進行中，請稍候…</span>`:`<button class="btn-link" id="adDelGo"${blk?" disabled":""}>到棋譜搜尋，選擇要刪除的棋譜 →</button>`}</p></section>`;
   h+=`<section class="panel" id="adRank"><div class="panel-h"><h2>重新計算排名</h2><p>排名或指標看起來沒有更新時使用</p></div>
     <p class="sub">用資料庫裡的全部對局，重新計算所有棋士的排名與各項指標（需要讀入整個資料庫，約 30 秒到 1 分鐘）。上傳、刪除、復原之後都會自動重算，平常不需要按。</p>
-    <p style="margin-top:10px"><button class="btn-link" id="upRank"${blk?" disabled":""}>重新計算排名…</button></p></section>`+fsBackupPanel()+fsImportPanel(false);
+    <p style="margin-top:10px"><button class="btn-link" id="upRank"${blk?" disabled":""}>重新計算排名…</button></p>
+    <p class="sub" style="margin-top:14px">舊棋補自動分段的切點：選 fenduan_table.json。會先顯示對到幾局，按確定才寫入。請先備份。</p>
+    <p style="margin-top:8px"><label class="btn-link" style="cursor:pointer">補切點…<input type="file" id="upCut" accept=".json" hidden${blk?" disabled":""}></label></p></section>`+fsBackupPanel()+fsImportPanel(false);
   el.innerHTML=h;
   bindUp(el);bindUpLog(el);
   const jump=id=>{const d=document.getElementById(id);if(!d)return;const stk=[document.querySelector("header.top"),document.getElementById("nav")].find(e=>e&&getComputedStyle(e).position==="sticky"&&e.getBoundingClientRect().height>0),off=(stk?stk.getBoundingClientRect().height:0)+12;scrollTo({top:d.getBoundingClientRect().top+scrollY-off,behavior:"smooth"})};
@@ -7383,7 +7585,7 @@ function oppAgree(L){
   const c=[[0,0,0],[0,0,0],[0,0,0]];
   for(const g of L){
     const mv=g.raw&&g.raw.moves;if(!mv)continue;
-    if(!g._oa){const o=[[0,0,0],[0,0,0],[0,0,0]];mv.forEach((m,k)=>{if(m.c===g.c||!m.p||m.srank==null)return;const ph=phaseOf(k+1);o[ph][2]++;if(m.srank===1)o[ph][0]++;if(m.srank>=1&&m.srank<=3)o[ph][1]++});g._oa=o}
+    if(!g._oa){const o=[[0,0,0],[0,0,0],[0,0,0]];mv.forEach((m,k)=>{if(m.c===g.c||!m.p||m.srank==null)return;const ph=phaseOf(k+1,g.raw&&g.raw.cut);o[ph][2]++;if(m.srank===1)o[ph][0]++;if(m.srank>=1&&m.srank<=3)o[ph][1]++});g._oa=o}
     for(let ph=0;ph<3;ph++)for(let j=0;j<3;j++)c[ph][j]+=g._oa[ph][j];
   }
   const r=(ph,j)=>c[ph][2]?c[ph][j]/c[ph][2]*100:null,t=j=>{const n=c[0][2]+c[1][2]+c[2][2];return n?(c[0][j]+c[1][j]+c[2][j])/n*100:null};
@@ -7621,7 +7823,7 @@ function cpBody(A,B){
       <div class="cpmid">${rdCtl(rdCan(rdA)||rdCan(rdB))}${radarSVG([{col:"var(--accent)",data:rdA},{col:"#C98A1E",data:rdB}])}${radarLegend([[A.name,"var(--accent)"],[B.name,"#C98A1E"]],S.rdMode==="abs",S.rdMode==="abs"&&S.rdBand&&(rdCan(rdA)||rdCan(rdB)))}<details class="more"><summary>圖的畫法與誤差範圍</summary><p class="sub">${rdNote(rdCan(rdA)||rdCan(rdB),true)}</p></details></div>
       ${side(rdB,"b",B.name,B.st.v)}</div>
     <details class="more"><summary>詳細說明（數字怎麼算的、準不準）</summary>    <p class="cpnote">六個項目都<b>考慮了對手強弱</b>：每一局都和同一局的對手比（同一盤棋、同樣的難度），再加上對手本身的水準。原本的 AI 吻合度會被對手強弱拉偏——強的棋士遇到的對手也強、棋局更難，數字反而不好看。
-    <br>· 布局／中盤＝每局比平均棋士多賺幾目（第 1–50 手、第 51–150 手；20 局以上棋士的平均＝0）　· 官子＝151 手起、目數差 15 目以內時，每手比平均棋士多賺幾目（越大越好；20 局以上棋士的平均＝±0.00；名次是它和官子最佳手比例一起評價的）
+    <br>· 布局／中盤＝每局比平均棋士多賺幾目（每局自動分段；20 局以上棋士的平均＝0）　· 官子＝自動分段的官子、目數差 15 目以內時，每手比平均棋士多賺幾目（越大越好；20 局以上棋士的平均＝±0.00；名次是它和官子最佳手比例一起評價的）
     <br>· 失著＝勝負未定（勝率 10–90%）時每手平均損失的勝率，越小越好　· AI 一致度＝下出 KataGo 最佳手的比例，再依對手強弱調整後的分數　· 等級分＝只看勝負，對手越強、贏的分量越重（1500＝20 局以上棋士的平均）
     ${RANK&&RANK.qf?`<br><b>準不準：</b>${cvSay()}`:""}</p></details></section>
   <section class="panel"><div class="panel-h"><h2>三個階段</h2>
@@ -7638,7 +7840,7 @@ function cpAgree(A,B){
   const oA=oppAgree(A.games),oB=oppAgree(B.games);
   const ox=(o,k)=>o[k]==null?"":`對手 ${o[k].toFixed(1)}%`;
   const ar=(id,lab)=>cpRow(id,A,B,lab,ox(oA,id),ox(oB,id));
-  const PH4=[["sf","s3f","布局（1–50 手）"],["sm","s3m","中盤（51–150 手）"],["se","s3e","官子（151 手起）"],["sa","s3a","全局"]];
+  const PH4=[["sf","s3f","布局"],["sm","s3m","中盤"],["se","s3e","官子（自動分段）"],["sa","s3a","全局"]];
   const h3=(t,first)=>`<h3 style="margin:${first?4:16}px 0 2px;font-size:13px;color:var(--muted)">${t}</h3>`;
   const wr=(L,c)=>{const w=winRate(c?L.filter(g=>g.c===c):L);return w.n?{p:w.w/w.n*100,w:w.w,n:w.n}:null};
   const winRow=(lab,c)=>{const a=wr(A.games,c),b=wr(B.games,c);
@@ -7742,8 +7944,7 @@ function go(p){
   window.scrollTo({top:0});
 }
 function renderFoot(){
-  const R=PHR();
-  const base=`階段劃分：布局 ${R[0]}、中盤 ${R[1]}、官子 ${R[2]}。每手勝率損失＝該手的勝率，與 AI 在同一局面的最佳著點相比少掉多少（只計負向），目前只計算打這手之前勝率落在 ${BAND().short} 的著手。「勝率下跌 ◯% 以上的著手」是指下了那一手之後自己的勝率掉了 ◯ 個百分點以上的手數，顯示的是每局平均（目前設定：${CFG.mt.join("% / ")}%）。對局檢討標記的失誤：布局勝率掉 ${CFG.thF1}% 以上、中盤掉 ${CFG.thM1}% 以上、官子目數損失 ${CFG.thE1} 目以上（大失誤：${CFG.thF2}%／${CFG.thM2}%／${CFG.thE2} 目）。AI 吻合度（前三選）＝實戰著手落在 AI 讀完（500 visits）後的前 3 名之內的比例；（最佳手）則是正好第 1 名的比例。常用布局依${CFG.omode!=="both"?`研究對象自己的前 ${CFG.oself} 子`:`雙方的前 ${CFG.depth} 手`}分組，並在 8 種對稱下合併。常用定石是前 ${JLIM} 手內同一個角（含中線 10×10 路）裡依序下的著手。`;
+  const base=`階段劃分：每局依盤面自動分成布局、中盤、官子（沒有進官子的棋，中盤算到最後一手）。每手勝率損失＝該手的勝率，與 AI 在同一局面的最佳著點相比少掉多少（只計負向），目前只計算打這手之前勝率落在 ${BAND().short} 的著手。「勝率下跌 ◯% 以上的著手」是指下了那一手之後自己的勝率掉了 ◯ 個百分點以上的手數，顯示的是每局平均（目前設定：${CFG.mt.join("% / ")}%）。對局檢討標記的失誤：布局勝率掉 ${CFG.thF1}% 以上、中盤掉 ${CFG.thM1}% 以上、官子目數損失 ${CFG.thE1} 目以上（大失誤：${CFG.thF2}%／${CFG.thM2}%／${CFG.thE2} 目）。AI 吻合度（前三選）＝實戰著手落在 AI 讀完（500 visits）後的前 3 名之內的比例；（最佳手）則是正好第 1 名的比例。常用布局依${CFG.omode!=="both"?`研究對象自己的前 ${CFG.oself} 子`:`雙方的前 ${CFG.depth} 手`}分組，並在 8 種對稱下合併。常用定石是前 ${JLIM} 手內同一個角（含中線 10×10 路）裡依序下的著手。`;
   document.getElementById("foot").innerHTML=
     MODE==="data"?base+` 棋譜為 ${INDEX?INDEX.n.toLocaleString():""} 局 KataGo 逐手分析結果（500 visits），勝率皆為黑棋視角換算。`
     :MODE==="sgf"?base+" 資料來自你載入的 SGF。"
